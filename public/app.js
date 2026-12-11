@@ -10,6 +10,71 @@ const baseTiles = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.pn
 // Layer groups for toggling
 const alertsLayer = L.layerGroup().addTo(map);
 const layerControl = L.control.layers(null, { 'Disaster Alerts': alertsLayer }, { collapsed: false }).addTo(map);
+// 1b. Temperature heat map (grid readings from /api/weather-grid)
+const GRID_STEP = 3; // degrees between grid points, must match server.js
+function tempColor(temp) {
+  const stops = [[59, 130, 246], [34, 197, 94], [250, 204, 21], [239, 68, 68]]; // blue → green → yellow → red
+  const t = Math.min(1, Math.max(0, (temp - 10) / 35));
+  const seg = t * (stops.length - 1);
+  const i = Math.min(Math.floor(seg), stops.length - 2);
+  const f = seg - i;
+  return stops[i].map((v, k) => Math.round(v + (stops[i + 1][k] - v) * f));
+}
+
+const WeatherHeat = L.Layer.extend({
+  initialize() { this._points = []; },
+  onAdd(map) {
+    this._map = map;
+    this._canvas = L.DomUtil.create('canvas');
+    map.getPanes().overlayPane.appendChild(this._canvas);
+    map.on('move zoom resize', this._draw, this);
+    this._draw();
+  },
+  onRemove(map) {
+    this._canvas.remove();
+    map.off('move zoom resize', this._draw, this);
+  },
+  setPoints(points) { this._points = points; this._draw(); },
+  _draw() {
+    const map = this._map, c = this._canvas, size = map.getSize();
+    c.width = size.x;
+    c.height = size.y;
+    L.DomUtil.setPosition(c, map.containerPointToLayerPoint([0, 0]));
+    const ctx = c.getContext('2d');
+    ctx.clearRect(0, 0, c.width, c.height);
+    if (!this._points.length) return;
+
+    // Blob radius = on-screen size of one grid cell (adapts to zoom)
+    const a = map.latLngToContainerPoint([0, 0]), b = map.latLngToContainerPoint([GRID_STEP, 0]);
+    const r = Math.abs(a.y - b.y) * 1.2;
+
+    ctx.globalAlpha = 0.5;
+    this._points.forEach((pt) => {
+      const { x, y } = map.latLngToContainerPoint([pt.lat, pt.lng]);
+      const [R, G, B] = tempColor(pt.temp);
+      const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+      g.addColorStop(0, `rgba(${R},${G},${B},1)`);
+      g.addColorStop(1, `rgba(${R},${G},${B},0)`);
+      ctx.fillStyle = g;
+      ctx.fillRect(x - r, y - r, r * 2, r * 2);
+    });
+  }
+});
+
+const weatherHeat = new WeatherHeat();
+layerControl.addOverlay(weatherHeat, 'Weather Heat Map (Temp)');
+weatherHeat.addTo(map);
+
+async function loadWeatherHeat() {
+  try {
+    const res = await fetch('/api/weather-grid');
+    weatherHeat.setPoints(await res.json());
+  } catch (err) {
+    console.error('Weather heat map failed:', err);
+  }
+}
+loadWeatherHeat();
+setInterval(loadWeatherHeat, 15 * 60 * 1000);
 
 // Toggle Dark / Light Map tiles
 const themeBtn = document.getElementById('theme-toggle');
@@ -50,6 +115,27 @@ function getColor(severity) {
   return '#22c55e';                            // Normal (Green)
 }
 
+function hazardKind(type = '') {
+  const t = type.toLowerCase();
+  if (/normal|advisory|monitor/.test(t)) return null;        // not a disaster: no map overlay
+  if (t.includes('fire')) return 'fire';
+  if (t.includes('heat')) return 'heat';
+  if (t.includes('cyclone') || t.includes('storm') || t.includes('wind')) return 'storm';
+  if (t.includes('rain') || t.includes('flood')) return 'rain';
+  return 'glow';                                              // earthquake and other disasters
+}
+
+function hazardIcon(kind, color) {
+  const icons = {
+    rain: '<div class="wx wx-rain"><div class="cloud"></div><i></i><i></i><i></i><i></i></div>',
+    storm: '<div class="wx wx-storm"><div class="cloud"></div><em></em><span></span><span></span></div>',
+    fire: '<div class="wx wx-fire"><em></em><em></em><em></em></div>',
+    heat: '<div class="wx wx-heat"><div class="sun"></div><b></b><b></b><b></b></div>',
+    glow: `<div class="wx wx-glow" style="--c:${color}"></div>`
+  };
+  return icons[kind];
+}
+
 // 3. Render alerts from MongoDB (Open-Meteo + GDACS + Admin Drills)
 function renderAlerts(alerts) {
   const listEl = document.getElementById('alert-list');
@@ -58,22 +144,26 @@ function renderAlerts(alerts) {
 
   alerts.forEach((alert) => {
     const color = getColor(alert.severity);
-
-    L.circle([alert.lat, alert.lng], {
-      color: color,
-      fillColor: color,
-      fillOpacity: 0.25,
-      radius: alert.radiusKm * 1000
-    }).addTo(alertsLayer);
-
-    const marker = L.marker([alert.lat, alert.lng]).addTo(alertsLayer);
-    marker.bindPopup(`
+    const kind = hazardKind(alert.type);
+    const popupHtml = `
       <strong>${alert.title}</strong><br/>
       <b>Source:</b> ${alert.source}<br/>
       <b>Type:</b> ${alert.type} (${alert.severity})<br/>
       <b>Area:</b> ${alert.location}<br/>
       <p style="margin-top:5px;">${alert.description}</p>
-    `);
+    `;
+
+    let marker = null;
+    if (kind) {
+      marker = L.marker([alert.lat, alert.lng], {
+        icon: L.divIcon({
+          className: '',
+          html: hazardIcon(kind, color),
+          iconSize: [90, 90],
+          iconAnchor: [45, 45]
+        })
+      }).addTo(alertsLayer).bindPopup(popupHtml);
+    }
 
     const card = document.createElement('div');
     card.className = 'alert-card';
@@ -88,13 +178,13 @@ function renderAlerts(alerts) {
 
     card.addEventListener('click', () => {
       map.setView([alert.lat, alert.lng], 7);
-      marker.openPopup();
+      if (marker) marker.openPopup();
+      else L.popup().setLatLng([alert.lat, alert.lng]).setContent(popupHtml).openOn(map);
     });
 
     listEl.appendChild(card);
   });
 }
-
 async function loadAlerts() {
   try {
     const res = await fetch('/api/alerts');
@@ -177,3 +267,82 @@ document.getElementById('city-search-form').addEventListener('submit', async (e)
     statusEl.textContent = 'Search failed (check internet connection).';
   }
 });
+// 7. Trip Planning tab (weather + disaster alerts + local Gemma advice)
+const tripBtn = document.getElementById('trip-tab-btn');
+const esc = (s = '') => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+tripBtn.addEventListener('click', () => {
+  const showTrip = document.getElementById('trip-view').classList.contains('d-none');
+  document.getElementById('map').classList.toggle('d-none', showTrip);
+  document.getElementById('trip-view').classList.toggle('d-none', !showTrip);
+  tripBtn.textContent = showTrip ? 'Map View' : 'Trip Planning';
+  if (!showTrip) map.invalidateSize();
+});
+
+document.getElementById('trip-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const body = {
+    destination: document.getElementById('trip-destination').value.trim(),
+    from: document.getElementById('trip-from').value,
+    to: document.getElementById('trip-to').value
+  };
+  const statusEl = document.getElementById('trip-status');
+  document.getElementById('trip-result').innerHTML = '';
+
+  if (body.to < body.from) {
+    statusEl.textContent = 'The "To" date must be after the "From" date.';
+    return;
+  }
+
+  statusEl.textContent = 'Fetching weather and alerts, then asking Gemma... (this can take a minute)';
+
+  try {
+    const res = await fetch('/api/trip-plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error);
+    statusEl.textContent = '';
+    renderTrip(data);
+  } catch (err) {
+    statusEl.textContent = err.message || 'Trip planning failed.';
+  }
+});
+
+function renderTrip(d) {
+  const rows = d.forecast.map((f) => `
+    <tr><td>${esc(f.date)}</td><td>${f.tmax}°C / ${f.tmin}°C</td><td>${f.rain} mm</td><td>${f.wind} km/h</td></tr>`).join('');
+
+  const forecastHtml = d.forecast.length
+    ? `<table class="table table-dark table-sm trip-result"><thead><tr><th>Date</th><th>Max / Min</th><th>Rain</th><th>Max wind</th></tr></thead><tbody>${rows}</tbody></table>`
+    : `<div class="small text-secondary">${esc(d.forecastNote || 'No forecast available.')}</div>`;
+
+  const alertsHtml = d.alerts.length
+    ? d.alerts.map((a) => `
+        <div class="alert-card" style="cursor:default">
+          <strong>${esc(a.type)}</strong>
+          <span class="badge" style="background:${getColor(a.severity)};color:#000">${esc(a.severity)}</span>
+          <div class="small text-secondary">${esc(a.location)} | ${esc(a.description)}</div>
+        </div>`).join('')
+    : `<div class="small text-success">No active disaster alerts within 250 km of ${esc(d.place)}.</div>`;
+
+  document.getElementById('trip-result').innerHTML = `
+    <h5 class="mb-2">${esc(d.place)}</h5>
+    <h6 class="text-uppercase text-secondary mt-3">Daily Forecast</h6>
+    ${forecastHtml}
+    <h6 class="text-uppercase text-secondary mt-3">Disaster Alerts Nearby</h6>
+    ${alertsHtml}
+    <h6 class="text-uppercase text-secondary mt-3">Gemma Trip Plan</h6>
+    <div class="p-3 rounded" style="background:#0f172a;border:1px solid #334155;white-space:pre-wrap">${esc(d.advice || d.aiError)}</div>
+  `;
+}
+
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch((err) => {
+      console.warn('Service worker registration failed:', err);
+    });
+  });
+}
