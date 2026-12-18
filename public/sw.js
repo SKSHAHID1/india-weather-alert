@@ -12,7 +12,15 @@ const ASSETS_TO_CACHE = [
 // 1. Install: Cache core app files
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS_TO_CACHE))
+    caches.open(CACHE_NAME).then(async (cache) => {
+      await Promise.all(ASSETS_TO_CACHE.map(async (asset) => {
+        try {
+          await cache.add(asset);
+        } catch (err) {
+          console.warn('Unable to cache asset:', asset);
+        }
+      }));
+    })
   );
   self.skipWaiting();
 });

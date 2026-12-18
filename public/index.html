@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>India Weather & Disaster Alert System</title>
+    <title>Sanket | Real-time disaster alerts and AI safety guidance</title>
   <link rel="manifest" href="manifest.json" />
 
   <!-- Bootstrap 5 & Leaflet CSS -->
@@ -51,6 +51,47 @@
       margin-top: 1.5rem;
       font-size: 0.85rem;
     }
+/* Disaster overlays: only real hazards are animated (no plain circles) */
+.wx { position: relative; width: 90px; height: 90px; pointer-events: none; }
+.wx .cloud { position: absolute; top: 22px; left: 20px; width: 50px; height: 18px; border-radius: 20px; background: #94a3b8; box-shadow: 10px -10px 0 4px #94a3b8, -10px -4px 0 0 #94a3b8; }
+
+/* Rain: grey cloud with falling drops */
+.wx-rain .cloud { background: #64748b; box-shadow: 10px -10px 0 4px #64748b, -10px -4px 0 0 #64748b; }
+.wx-rain i { position: absolute; top: 46px; width: 2px; height: 14px; border-radius: 2px; background: #60a5fa; animation: drop 1s linear infinite; }
+.wx-rain i:nth-child(1) { left: 24px; }
+.wx-rain i:nth-child(2) { left: 36px; animation-delay: .3s; }
+.wx-rain i:nth-child(3) { left: 48px; animation-delay: .6s; }
+.wx-rain i:nth-child(4) { left: 60px; animation-delay: .15s; }
+@keyframes drop { 0% { transform: translateY(0); opacity: 0; } 20% { opacity: 1; } 100% { transform: translateY(30px); opacity: 0; } }
+
+/* Storm: dark cloud, flashing lightning, sliding wind streaks */
+.wx-storm .cloud { background: #334155; box-shadow: 10px -10px 0 4px #334155, -10px -4px 0 0 #334155; }
+.wx-storm em { position: absolute; top: 44px; left: 40px; width: 14px; height: 26px; background: #facc15; clip-path: polygon(50% 0, 100% 40%, 60% 40%, 90% 100%, 0 50%, 40% 50%, 10% 0); animation: flash .9s steps(2, end) infinite; }
+.wx-storm span { position: absolute; height: 2px; width: 24px; background: rgba(203, 213, 225, .7); animation: wind .8s linear infinite; }
+.wx-storm span:nth-of-type(1) { top: 34px; left: 0; }
+.wx-storm span:nth-of-type(2) { top: 62px; left: 8px; animation-delay: .4s; }
+@keyframes flash { 0%, 45% { opacity: 1; } 50%, 100% { opacity: .15; } }
+@keyframes wind { from { transform: translateX(0); opacity: 0; } 30% { opacity: 1; } to { transform: translateX(80px); opacity: 0; } }
+
+/* Fire: flickering flames */
+.wx-fire em { position: absolute; bottom: 12px; width: 18px; height: 34px; border-radius: 50% 50% 50% 50% / 60% 60% 40% 40%; background: linear-gradient(to top, #dc2626, #f97316 55%, #facc15); transform-origin: bottom center; animation: flame .6s ease-in-out infinite alternate; }
+.wx-fire em:nth-child(1) { left: 18px; height: 28px; }
+.wx-fire em:nth-child(2) { left: 36px; height: 40px; }
+.wx-fire em:nth-child(3) { left: 54px; height: 30px; animation-delay: .3s; }
+@keyframes flame { from { transform: scale(1, .9) skewX(-3deg); } to { transform: scale(.9, 1.1) skewX(3deg); } }
+
+/* Heat wave: pulsing sun with rising heat shimmer */
+.wx-heat .sun { position: absolute; top: 24px; left: 30px; width: 30px; height: 30px; border-radius: 50%; background: #f97316; box-shadow: 0 0 18px #f97316; animation: sunPulse 2s ease-in-out infinite; }
+.wx-heat b { position: absolute; bottom: 12px; width: 4px; height: 20px; border-radius: 4px; background: rgba(251, 146, 60, .8); animation: rise 2s ease-in infinite; }
+.wx-heat b:nth-of-type(1) { left: 24px; }
+.wx-heat b:nth-of-type(2) { left: 44px; animation-delay: .6s; }
+.wx-heat b:nth-of-type(3) { left: 62px; animation-delay: 1.2s; }
+@keyframes sunPulse { 0%, 100% { transform: scale(.9); } 50% { transform: scale(1.1); } }
+@keyframes rise { 0% { transform: translateY(0); opacity: 0; } 30% { opacity: .9; } 100% { transform: translateY(-30px); opacity: 0; } }
+
+/* Other disasters (earthquake etc.): breathing glow */
+.wx-glow { border: 2px solid var(--c); background: radial-gradient(circle, var(--c) 0%, transparent 70%); animation: pulse 2s infinite; }
+@keyframes pulse { 0% { transform: scale(.4); opacity: .8; } 100% { transform: scale(1.2); opacity: 0; } }
     .dark-map-tiles .leaflet-tile-pane {
      filter: invert(100%) hue-rotate(180deg) brightness(95%) contrast(90%);
     }
@@ -59,8 +100,9 @@
 <body>
 
   <nav class="navbar navbar-dark px-3">
-    <span class="navbar-brand mb-0 h1">India Disaster Alert Map</span>
+        <span class="navbar-brand mb-0 h1">Sanket<small class="text-secondary ms-2" style="font-size:.6em">Real-time disaster alerts and AI safety guidance</small></span>
     <div class="d-flex align-items-center gap-2">
+      <button id="trip-tab-btn" class="btn btn-outline-info btn-sm">Trip Planning</button>
       <button id="theme-toggle" class="btn btn-outline-light btn-sm">Light Map</button>
       <a href="/admin.html" class="btn btn-primary btn-sm">Admin Drill</a>
       <span class="badge bg-success" id="status-badge">Online</span>
@@ -98,6 +140,25 @@
       <!-- Right Side Interactive Map -->
       <div class="col-md-9">
         <div id="map"></div>
+        <div id="trip-view" class="d-none p-3 overflow-auto" style="height: calc(100vh - 56px);">
+  <form id="trip-form" class="row g-2 align-items-end mb-3">
+    <div class="col-md-4">
+      <label class="form-label small text-secondary mb-1">Destination (India)</label>
+      <input type="text" id="trip-destination" class="form-control bg-dark text-light border-secondary" placeholder="e.g. Shimla" required />
+    </div>
+    <div class="col-md-3">
+      <label class="form-label small text-secondary mb-1">From</label>
+      <input type="date" id="trip-from" class="form-control bg-dark text-light border-secondary" required />
+    </div>
+    <div class="col-md-3">
+      <label class="form-label small text-secondary mb-1">To</label>
+      <input type="date" id="trip-to" class="form-control bg-dark text-light border-secondary" required />
+    </div>
+    <div class="col-md-2"><button class="btn btn-primary w-100" type="submit">Plan Trip</button></div>
+  </form>
+  <div id="trip-status" class="small text-warning mb-2"></div>
+  <div id="trip-result"></div>
+</div>
       </div>
     </div>
   </div>

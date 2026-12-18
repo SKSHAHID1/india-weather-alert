@@ -2,8 +2,9 @@ const mongoose = require('mongoose');
 
 async function connectDB() {
   try {
-    await mongoose.connect('mongodb://127.0.0.1:27017/india_weather_alert');
-    console.log('Connected to local MongoDB');
+    const mongoUri = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/india_weather_alert';
+    await mongoose.connect(mongoUri);
+    console.log('Connected to MongoDB');
   } catch (err) {
     console.error('MongoDB connection failed:', err.message);
     process.exit(1);

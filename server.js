@@ -1,11 +1,14 @@
+require('dotenv').config();
+
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const cron = require('node-cron');
 const { connectDB, Alert } = require('./db');
+const { getSachetAlerts, refreshSachet } = require('./sachet');
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.use(cors());
 app.use(express.json());
@@ -47,72 +50,6 @@ const monitoredCities = [
   { name: 'Port Blair, Andaman & Nicobar', lat: 11.6234, lng: 92.7265 }
 ];
 
-// Fetch live weather for ALL Indian capitals in 1 single batch API call
-async function fetchLiveWeatherAlerts() {
-  console.log('Fetching live weather data for all Indian capitals...');
-
-  try {
-    const lats = monitoredCities.map((c) => c.lat).join(',');
-    const lngs = monitoredCities.map((c) => c.lng).join(',');
-
-    const url = `https://api.open-meteo.com/v1/forecast?latitude=${lats}&longitude=${lngs}&current=temperature_2m,wind_speed_10m,rain`;
-    const response = await fetch(url);
-    const dataList = await response.json();
-
-    const results = Array.isArray(dataList) ? dataList : [dataList];
-    const freshAlerts = [];
-
-    results.forEach((data, index) => {
-      if (!data.current) return;
-      const city = monitoredCities[index];
-      const temp = data.current.temperature_2m;
-      const wind = data.current.wind_speed_10m;
-      const rain = data.current.rain;
-
-      let type = 'Weather Monitor';
-      let severity = 'Yellow';
-      let title = `Live Status: ${temp}°C`;
-      let radiusKm = 40;
-
-      if (wind >= 60) {
-        type = 'Cyclone / High Wind';
-        severity = 'Red';
-        title = `Severe Wind Alert (${wind} km/h)`;
-        radiusKm = 90;
-      } else if (rain >= 10) {
-        type = 'Heavy Storm / Rain';
-        severity = 'Orange';
-        title = `Heavy Rain Alert (${rain} mm)`;
-        radiusKm = 60;
-      } else if (temp >= 40) {
-        type = 'Heatwave';
-        severity = 'Red';
-        title = `Extreme Heat Alert (${temp}°C)`;
-        radiusKm = 70;
-      }
-
-      freshAlerts.push({
-        source: 'Open-Meteo',
-        type,
-        severity,
-        title,
-        location: city.name,
-        lat: city.lat,
-        lng: city.lng,
-        radiusKm,
-        description: `Temp: ${temp}°C | Wind: ${wind} km/h | Rain: ${rain} mm (Live Open-Meteo)`
-      });
-    });
-
-    await Alert.deleteMany({ source: 'Open-Meteo' });
-    await Alert.insertMany(freshAlerts);
-
-    console.log(`MongoDB updated with ${freshAlerts.length} Indian cities.`);
-  } catch (err) {
-    console.error('Error fetching Open-Meteo batch data:', err.message);
-  }
-}
-
 // Fetch live weather from Open-Meteo and store in MongoDB
 async function fetchLiveWeatherAlerts() {
   console.log('Fetching live weather data from Open-Meteo...');
@@ -123,6 +60,7 @@ async function fetchLiveWeatherAlerts() {
     for (const city of monitoredCities) {
       const url = `https://api.open-meteo.com/v1/forecast?latitude=${city.lat}&longitude=${city.lng}&current=temperature_2m,wind_speed_10m,rain`;
       const response = await fetch(url);
+      if (!response.ok) throw new Error(`Open-Meteo returned HTTP ${response.status}`);
       const data = await response.json();
 
       if (!data.current) continue;
@@ -198,6 +136,7 @@ async function fetchGDACSAlerts() {
 
     const url = `https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH?eventlist=TC;FL;EQ;WF&fromdate=${fromDate}&todate=${toDate}&alertlevel=red;orange;green`;
     const response = await fetch(url);
+    if (!response.ok) throw new Error(`GDACS returned HTTP ${response.status}`);
     const data = await response.json();
 
     if (!data.features) return;
@@ -250,6 +189,16 @@ async function fetchGDACSAlerts() {
 app.post('/api/alerts/drill', async (req, res) => {
   try {
     const { type, severity, title, location, lat, lng, radiusKm, description } = req.body;
+    const latitude = Number(lat);
+    const longitude = Number(lng);
+    const radius = Number(radiusKm);
+
+    if (!type || !severity || !title || !location || !description ||
+      !Number.isFinite(latitude) || latitude < -90 || latitude > 90 ||
+      !Number.isFinite(longitude) || longitude < -180 || longitude > 180 ||
+      !Number.isFinite(radius) || radius <= 0) {
+      return res.status(400).json({ error: 'Provide valid drill alert fields and coordinates.' });
+    }
 
     const drillAlert = await Alert.create({
       source: 'Admin-Drill',
@@ -257,9 +206,9 @@ app.post('/api/alerts/drill', async (req, res) => {
       severity,
       title,
       location,
-      lat: Number(lat),
-      lng: Number(lng),
-      radiusKm: Number(radiusKm),
+      lat: latitude,
+      lng: longitude,
+      radiusKm: radius,
       description: `[SIMULATION] ${description}`
     });
 
@@ -282,24 +231,38 @@ app.delete('/api/alerts/drill', async (req, res) => {
 // Endpoint: Read alerts from MongoDB
 app.get('/api/alerts', async (req, res) => {
   try {
-    const alerts = await Alert.find().sort({ updatedAt: -1 });
-    res.json(alerts);
+    const stored = await Alert.find().sort({ updatedAt: -1 }).lean();
+    // SACHET alerts come from the cache, so this never waits on the NDMA site
+    res.json([...getSachetAlerts(), ...stored]);
   } catch (err) {
     res.status(500).json({ error: 'Failed to load alerts from database' });
   }
 });
 
-// Start MongoDB connection, fetch data, and start server
+require('./trip')(app);
+
+// Start MongoDB connection, fetch data, and start server once
 connectDB().then(() => {
   fetchLiveWeatherAlerts();
   fetchGDACSAlerts();
+  refreshSachet();
 
   cron.schedule('*/15 * * * *', () => {
     fetchLiveWeatherAlerts();
     fetchGDACSAlerts();
   });
+  cron.schedule('*/10 * * * *', () => refreshSachet());
 
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     console.log(`Server running at http://localhost:${PORT}`);
+  });
+
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`Port ${PORT} is already in use. Set PORT to a free port and restart.`);
+    } else {
+      console.error('Server failed to start:', err.message);
+    }
+    process.exit(1);
   });
 });
